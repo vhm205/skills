@@ -8,9 +8,11 @@ description: "Use when a change is about to be claimed done, fixed, passing or r
 For Small work, use `.aiek/core/small-changes.md`; it owns the inline completion path.
 Consult the guidance below only when the task needs it.
 
-**Iron rule: no completion claim without fresh verification evidence.**
-If you did not run the check in this session after the last edit affecting its scope, you
-cannot say it passes.
+**Iron rule: no DONE claim without evidence for every required acceptance criterion.**
+Evidence may be reused across sessions only when its source, adapter/configuration, runtime (when
+relevant), scope, and criteria fingerprints still match. Otherwise rerun affected checks.
+An unverified required criterion means **unverified under remaining risks**, not DONE; unknown or
+missing evidence is not a pass.
 
 ## What counts as passing
 

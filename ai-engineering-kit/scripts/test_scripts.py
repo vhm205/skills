@@ -16,6 +16,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import shlex
 import unittest
 from pathlib import Path
 
@@ -403,30 +404,238 @@ class VerifyTests(ScriptTestCase):
         self.assert_rc(result, 1)
         self.assertIn("deployed environment", result.stdout)
 
-    def test_baseline_file_accepts_known_failure(self):
-        self.adapter(
-            '  test: python3 -c "import sys; print(\'KNOWN-BROKEN\'); sys.exit(1)"\n'
-        )
-        baseline = self.root / "docs" / "baseline.txt"
-        baseline.parent.mkdir()
-        baseline.write_text("# known failures\nKNOWN-BROKEN\n")
+    def test_baseline_file_does_not_waive_unstructured_failure(self):
         write_adapter(
             self.root,
             """
 verify:
-  test: python3 -c "import sys; print('KNOWN-BROKEN'); sys.exit(1)"
+  test: python3 -c "import sys; print('FAILED test_known'); sys.exit(1)"
 baselines:
   - name: unit
     kind: file
     value: docs/baseline.txt
 """,
         )
+        baseline = self.root / "docs" / "baseline.txt"
+        baseline.parent.mkdir()
+        baseline.write_text("test_known\\n")
         result = run(VERIFY, "--repo", self.root, "--only", "test")
-        self.assert_rc(result, 0)
-        self.assertIn("baseline", result.stdout.lower())
+        self.assert_rc(result, 1)
         evidence = json.loads((self.evidence() / "evidence.json").read_text())
-        self.assertEqual(evidence["result"], "pass")
-        self.assertEqual(len(evidence["baseline"]["accepted_failures"]), 1)
+        self.assertEqual(evidence["commands"][0]["status"], "fail")
+        self.assertFalse(evidence["baseline"]["accepted_failures"])
+        self.assertEqual(evidence["completion"], "unverified")
+
+    def test_junit_baseline_requires_complete_report(self):
+        write_adapter(
+            self.root,
+            """
+verify:
+  test: python3 -c "import pathlib,sys; pathlib.Path(sys.argv[1]).write_text('<testsuite tests=\\\"2\\\" failures=\\\"2\\\" errors=\\\"0\\\" skipped=\\\"0\\\"><testcase classname=\\\"suite\\\" name=\\\"known\\\"><failure/></testcase><testcase classname=\\\"suite\\\" name=\\\"new\\\"><failure/></testcase></testsuite>'); sys.exit(1)" {junit}
+baselines:
+  - name: unit
+    kind: file
+    value: docs/baseline.txt
+""",
+        )
+        baseline = self.root / "docs" / "baseline.txt"
+        baseline.parent.mkdir()
+        baseline.write_text("suite::known\\n")
+        result = run(VERIFY, "--repo", self.root, "--only", "test")
+        self.assert_rc(result, 1)
+        evidence = json.loads((self.evidence() / "evidence.json").read_text())
+        self.assertEqual(evidence["commands"][0]["status"], "fail")
+        self.assertFalse(evidence["baseline"]["accepted_failures"])
+
+    def init_git(self):
+        git_ok("init", cwd=self.root)
+        git_ok("config", "user.email", "test@example.invalid", cwd=self.root)
+        git_ok("config", "user.name", "Verifier Test", cwd=self.root)
+
+    def pytest_command(self):
+        return "%s -m pytest -q --junitxml={junit} tests/test_cases.py" % shlex.quote(PYTHON)
+
+    def test_real_pytest_known_failure_and_required_case_success(self):
+        self.init_git()
+        write_adapter(self.root, "verify:\n  test: " + self.pytest_command() + "\nbaselines:\n  - name: known\n    kind: file\n    value: docs/baseline.txt\n")
+        (self.root / "tests").mkdir()
+        (self.root / "tests" / "test_cases.py").write_text("def test_known_failure():\n    assert False\ndef test_acceptance_case():\n    assert True\n")
+        (self.root / "docs").mkdir()
+        (self.root / "docs" / "baseline.txt").write_text("tests.test_cases::test_known_failure\n")
+        git_ok("add", ".", cwd=self.root)
+        git_ok("commit", "-m", "fixture", cwd=self.root)
+        result = run(VERIFY, "--repo", self.root, "--only", "test", "--require-case", "test:tests.test_cases::test_acceptance_case", "--json")
+        self.assert_rc(result, 0)
+        payload = json.loads(result.stdout)
+        self.assertEqual(payload["commands"][0]["status"], "baseline_accepted")
+        self.assertEqual(payload["baseline"]["accepted_failures"], ["test: tests.test_cases::test_known_failure"])
+        self.assertEqual(payload["completion"], "verified")
+        self.assertIn("--only test", (self.evidence() / "evidence.md").read_text())
+
+    def test_real_pytest_required_case_failure_missing_skipped_and_zero(self):
+        cases = {
+            "failed": "def test_required():\n    assert False\ndef test_other():\n    assert True\n",
+            "missing": "def test_other():\n    assert True\n",
+            "skipped": "import pytest\n@pytest.mark.skip(reason='fixture')\ndef test_required():\n    assert True\ndef test_other():\n    assert True\n",
+            "zero": "def helper():\n    assert True\n",
+        }
+        for case, body in cases.items():
+            with self.subTest(case=case):
+                self.root = Path(self.temp.name) / case
+                self.root.mkdir()
+                self.adapter("  test: " + self.pytest_command() + "\n")
+                (self.root / "tests").mkdir()
+                (self.root / "tests" / "test_cases.py").write_text(body)
+                result = run(VERIFY, "--repo", self.root, "--only", "test", "--require-case", "test:tests.test_cases::test_required", "--json")
+                self.assert_rc(result, 1)
+                payload = json.loads(result.stdout)
+                self.assertNotEqual(payload["completion"], "verified")
+                self.assertIn(payload["commands"][0]["status"], ("fail", "incomplete"))
+
+    def test_junit_parser_rejects_counter_and_state_disagreement(self):
+        from verify import _junit_case_results
+        cases = (
+            '<testsuite tests="1" failures="1" errors="0" skipped="0"><testcase classname="suite" name="case"/></testsuite>',
+            '<testsuite tests="1" failures="0" errors="0" skipped="0"><testcase classname="suite" name="case"><failure/></testcase></testsuite>',
+            '<testsuite tests="1" failures="1" errors="0" skipped="0"><testcase classname="suite" name="case"><failure/><skipped/></testcase></testsuite>',
+            '<testsuites tests="2" failures="0" errors="0" skipped="0"><testsuite tests="1" failures="0" errors="0" skipped="0"><testcase classname="suite" name="case"/></testsuite></testsuites>',
+        )
+        for xml in cases:
+            with self.subTest(xml=xml):
+                report = self.root / "report.xml"
+                report.write_text(xml)
+                self.assertIsNone(_junit_case_results(report))
+
+    def test_junit_failure_with_zero_exit_is_not_verified(self):
+        self.adapter("  test: printf '%s' '<testsuite tests=\"2\" failures=\"1\" errors=\"0\" skipped=\"0\"><testcase classname=\"suite\" name=\"required\"/><testcase classname=\"suite\" name=\"broken\"><failure/></testcase></testsuite>' > {junit}\n")
+        result = run(VERIFY, "--repo", self.root, "--only", "test", "--require-case", "test:suite::required", "--json")
+        self.assert_rc(result, 1)
+        payload = json.loads(result.stdout)
+        self.assertEqual(payload["commands"][0]["status"], "fail")
+        self.assertEqual(payload["completion"], "unverified")
+
+    def test_real_pytest_new_failure_malformed_and_crash_not_waived(self):
+        cases = {
+            "new": ("def test_known():\n    assert False\ndef test_new():\n    assert False\n", "tests.test_cases::test_known\n"),
+            "malformed": ("def test_known():\n    assert False\n", "tests.test_cases::test_known\n"),
+            "crash": ("import os\nos._exit(7)\n", "tests.test_cases::test_known\n"),
+        }
+        for case, (body, baseline) in cases.items():
+            with self.subTest(case=case):
+                self.root = Path(self.temp.name) / case
+                self.root.mkdir()
+                self.init_git()
+                command = "python3 -c \"import sys; sys.exit(7)\" {junit}" if case == "crash" else self.pytest_command()
+                if case == "malformed":
+                    command = "python3 -c \"import pathlib,sys; pathlib.Path(sys.argv[1]).write_text(\\\"<bad\\\"); sys.exit(1)\" {junit}"
+                write_adapter(self.root, "verify:\n  test: " + command + "\nbaselines:\n  - name: known\n    kind: file\n    value: docs/baseline.txt\n")
+                (self.root / "tests").mkdir()
+                (self.root / "tests" / "test_cases.py").write_text(body)
+                (self.root / "docs").mkdir()
+                (self.root / "docs" / "baseline.txt").write_text(baseline)
+                git_ok("add", ".", cwd=self.root)
+                git_ok("commit", "-m", "fixture", cwd=self.root)
+                result = run(VERIFY, "--repo", self.root, "--only", "test", "--json")
+                self.assert_rc(result, 1)
+                payload = json.loads(result.stdout)
+                self.assertFalse(payload["baseline"]["accepted_failures"])
+                self.assertNotEqual(payload["commands"][0]["status"], "baseline_accepted")
+
+    def test_dirty_baseline_and_v1_symlink_never_waive(self):
+        for legacy in (False, True):
+            with self.subTest(legacy=legacy):
+                self.root = Path(self.temp.name) / ("legacy" if legacy else "dirty")
+                self.root.mkdir()
+                self.init_git()
+                baselines = "baseline: docs/baseline.txt\n" if legacy else "baselines:\n  - name: unit\n    kind: file\n    value: docs/baseline.txt\n"
+                write_adapter(self.root, "verify:\n  test: " + self.pytest_command() + "\n" + baselines)
+                (self.root / "tests").mkdir()
+                (self.root / "tests" / "test_cases.py").write_text("def test_known():\n    assert False\n")
+                (self.root / "docs").mkdir()
+                baseline = self.root / "docs" / "baseline.txt"
+                baseline.write_text("tests.test_cases::test_known\n")
+                git_ok("add", ".", cwd=self.root)
+                git_ok("commit", "-m", "fixture", cwd=self.root)
+                if legacy:
+                    baseline.unlink()
+                    baseline.symlink_to("missing-target")
+                else:
+                    baseline.write_text("tests.test_cases::test_known\n# dirty\n")
+                result = run(VERIFY, "--repo", self.root, "--only", "test", "--json")
+                self.assert_rc(result, 1)
+                self.assertFalse(json.loads(result.stdout)["baseline"]["accepted_failures"])
+
+    def test_nonzero_incomplete_xml_and_failure_without_junit_fail(self):
+        for command in ("python3 -c \"import sys; sys.exit(1)\"", "python3 -c \"import pathlib,sys; pathlib.Path(sys.argv[1]).write_text('<testsuite tests=\\\"1\\\" failures=\\\"1\\\"><testcase name=\\\"partial\\\"><failure/></testcase></testsuite>'); sys.exit(1)\" {junit}"):
+            self.root = Path(self.temp.name) / str(len(list(Path(self.temp.name).iterdir())))
+            self.root.mkdir()
+            self.adapter("  test: " + command + "\n")
+            result = run(VERIFY, "--repo", self.root, "--only", "test", "--json")
+            self.assert_rc(result, 1)
+            self.assertEqual(json.loads(result.stdout)["completion"], "unverified")
+
+    def test_default_evidence_and_dependency_cache_do_not_change_fingerprint(self):
+        from verify import _source_fingerprint
+        self.init_git()
+        (self.root / "tracked.txt").write_text("stable\n")
+        git_ok("add", ".", cwd=self.root)
+        git_ok("commit", "-m", "fixture", cwd=self.root)
+        evidence = self.root / ".aiek" / "evidence"
+        before = _source_fingerprint(self.root, evidence_dir=evidence)
+        (evidence / "runs" / "old").mkdir(parents=True)
+        (evidence / "runs" / "old" / "evidence.json").write_text("old record")
+        (self.root / "node_modules").mkdir()
+        (self.root / "node_modules" / "cache.txt").write_text("ephemeral")
+        after = _source_fingerprint(self.root, evidence_dir=evidence)
+        self.assertEqual(before["digest"], after["digest"])
+        self.assertTrue(before["valid"])
+
+    def test_no_required_cases_means_unverified_completion(self):
+        self.init_git()
+        write_adapter(self.root, 'verify:\n  lint: python3 -c "print(\'pass\')"\n')
+        git_ok("add", ".", cwd=self.root)
+        git_ok("commit", "-m", "fixture", cwd=self.root)
+        result = run(VERIFY, "--repo", self.root, "--only", "lint", "--json")
+        self.assert_rc(result, 0)
+        payload = json.loads(result.stdout)
+        self.assertEqual(payload["completion"], "unverified")
+        self.assertEqual(payload["acceptance"], {"required": 0, "proven": 0, "complete": False})
+
+    def test_source_fingerprint_refuses_untracked_symlinks(self):
+        from verify import _source_fingerprint
+        self.init_git()
+        (self.root / "tracked.txt").write_text("tracked\\n")
+        git_ok("add", ".", cwd=self.root)
+        git_ok("commit", "-m", "fixture", cwd=self.root)
+        (self.root / "link").symlink_to("missing")
+        fingerprint = _source_fingerprint(self.root)
+        self.assertFalse(fingerprint["valid"])
+
+    def test_source_mutation_and_interruption_keep_run_evidence(self):
+        self.init_git()
+        (self.root / "source.txt").write_text("initial\n")
+        write_adapter(self.root, "verify:\n  test: python3 -c \"import pathlib,time; time.sleep(.3); pathlib.Path('source.txt').write_text('changed')\"\n")
+        git_ok("add", ".", cwd=self.root)
+        git_ok("commit", "-m", "fixture", cwd=self.root)
+        result = run(VERIFY, "--repo", self.root, "--only", "test", "--json")
+        self.assert_rc(result, 1)
+        payload = json.loads(result.stdout)
+        self.assertFalse(payload["source"]["valid"])
+        self.assertIn("source snapshot changed", " ".join(payload["failures"]))
+        previous = json.loads((self.evidence() / "evidence.json").read_text())
+        previous_run = previous["run_id"]
+        write_adapter(self.root, "verify:\n  test: python3 -c \"import time; time.sleep(10)\"\n")
+        command = [PYTHON, str(VERIFY), "--repo", str(self.root), "--only", "test", "--timeout", "30", "--json"]
+        process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        import time
+        time.sleep(.5)
+        process.terminate()
+        process.communicate(timeout=5)
+        latest = json.loads((self.evidence() / "evidence.json").read_text())
+        self.assertEqual(latest["run_id"], previous_run)
+        runs = list((self.evidence() / "runs").glob("*/run.json"))
+        interrupted = [json.loads(path.read_text()) for path in runs if json.loads(path.read_text()).get("status") == "running"]
+        self.assertTrue(interrupted)
 
     def test_prose_baseline_does_not_hide_failures(self):
         write_adapter(

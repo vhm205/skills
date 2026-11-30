@@ -20,9 +20,12 @@ Safety rules, enforced here rather than left to the agent:
 Exit codes: 0 = pass, 1 = failure/refusal/unavailable selection, 2 = bad usage.
 """
 
-from __future__ import annotations
-
 import argparse
+
+import hashlib
+import uuid
+
+import xml.etree.ElementTree as ET
 import json
 import os
 import re
@@ -222,6 +225,14 @@ def _now():
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+
+
+def _zero_tests(result):
+    output = "\\n".join((result.get("stdout_tail", ""), result.get("stderr_tail", ""))).lower()
+    patterns = ("no tests ran", "collected 0 items", "no test files found", "no tests found")
+    return result.get("status") == "pass" and any(pattern in output for pattern in patterns)
+
+
 def _tail(text, max_lines=40, max_chars=4000):
     if not text:
         return ""
@@ -411,68 +422,182 @@ def _apply_paths(selected, paths):
             item["command"] = item["command"].replace("{path}", quoted)
     return [item["key"] for item in selected if "{path}" in item["command"]]
 
+def _apply_junit_report(selected, report_dir):
+    report_dir = Path(report_dir)
+    if any("{junit}" in item["command"] for item in selected):
+        report_dir.mkdir(parents=True, exist_ok=True)
+    reports = {}
+    for item in selected:
+        if "{junit}" in item["command"]:
+            report = report_dir / (item["key"] + ".xml")
+            item["command"] = item["command"].replace("{junit}", shlex.quote(str(report)))
+            reports[item["key"]] = str(report)
+    return reports
+
+
+
+
+
+def _junit_case_results(path):
+    """Return consistent unique JUnit IDs and states, or None for invalid reports."""
+    try:
+        root = ET.parse(path).getroot()
+    except (OSError, ET.ParseError):
+        return None
+    suites = [root] if root.tag.endswith("testsuite") else list(root.iter("testsuite"))
+    cases = {}
+    totals = [0, 0, 0, 0]
+    for suite in suites:
+        try:
+            values = [int(suite.attrib[key]) for key in ("tests", "failures", "errors", "skipped")]
+        except (KeyError, ValueError):
+            return None
+        nodes = [node for node in list(suite) if node.tag.endswith("testcase")]
+        if values[0] != len(nodes) or any(value < 0 for value in values) or values[1] + values[2] + values[3] > values[0]:
+            return None
+        counts = [0, 0, 0, 0]
+        for node in nodes:
+            ident = "::".join(part for part in (node.attrib.get("classname"), node.attrib.get("name")) if part)
+            if not ident or ident in cases:
+                return None
+            failure_nodes = [child for child in list(node) if child.tag.endswith("failure")]
+            error_nodes = [child for child in list(node) if child.tag.endswith("error")]
+            skipped_nodes = [child for child in list(node) if child.tag.endswith("skipped")]
+            groups = (failure_nodes, error_nodes, skipped_nodes)
+            if any(len(group) > 1 for group in groups) or sum(bool(group) for group in groups) > 1:
+                return None
+            state = "error" if error_nodes else "failed" if failure_nodes else "skipped" if skipped_nodes else "passed"
+            cases[ident] = state
+            counts[0] += 1
+            if state != "passed":
+                counts[{"passed": 0, "failed": 1, "error": 2, "skipped": 3}[state]] += 1
+        if counts != values:
+            return None
+        totals = [left + right for left, right in zip(totals, values)]
+    if not suites or totals[0] == 0:
+        return None
+    if root.tag.endswith("testsuites") and any(key in root.attrib for key in ("tests", "failures", "errors", "skipped")):
+        try:
+            aggregate = [int(root.attrib[key]) for key in ("tests", "failures", "errors", "skipped")]
+        except (KeyError, ValueError):
+            return None
+        if aggregate != totals:
+            return None
+    return cases
+
+
+def _source_fingerprint(repo, adapter_path=None, evidence_dir=None):
+    """Return compact git state fingerprint; non-git repositories remain unverified."""
+    repo = Path(repo)
+    try:
+        head = subprocess.run(["git", "-C", str(repo), "rev-parse", "HEAD"], capture_output=True, text=True, check=True).stdout.strip()
+        exclusions = []
+        if evidence_dir is not None:
+            try:
+                evidence_arg = Path(evidence_dir).resolve().relative_to(repo.resolve()).as_posix().rstrip("/")
+                exclusions = [":(exclude)%s/**" % evidence_arg, ":(exclude)%s" % evidence_arg]
+            except ValueError:
+                pass
+        tracked = subprocess.run(["git", "-C", str(repo), "diff", "HEAD", "--binary", "--"] + exclusions, capture_output=True, check=True).stdout
+        staged = subprocess.run(["git", "-C", str(repo), "diff", "--cached", "--binary", "--"] + exclusions, capture_output=True, check=True).stdout
+        names = subprocess.run(["git", "-C", str(repo), "ls-files", "-z", "--others", "--exclude-standard"], capture_output=True, check=True).stdout.split(b"\0")
+        untracked = hashlib.sha256()
+        ignored_dirs = {"node_modules", "vendor", ".pytest_cache", ".mypy_cache", ".ruff_cache", "__pycache__", ".venv", "venv", "dist", "build"}
+        evidence_relative = None
+        if evidence_dir is not None:
+            try:
+                evidence_relative = Path(evidence_dir).resolve().relative_to(repo.resolve()).as_posix().rstrip("/")
+            except ValueError:
+                pass
+        for raw_name in sorted(name for name in names if name):
+            name = os.fsdecode(raw_name)
+            path = repo / name
+            parts = Path(name).parts
+            nested_repo = any((repo.joinpath(*parts[:index]) / ".git").exists() for index in range(1, len(parts)))
+            if any(part in ignored_dirs for part in parts) or (evidence_relative and (name == evidence_relative or name.startswith(evidence_relative + "/"))):
+                continue
+            if path.is_symlink() or path.is_dir() or not path.is_file() or nested_repo:
+                raise OSError("unsupported untracked source input: %s" % name)
+            untracked.update(raw_name + b"\0")
+            untracked.update(hashlib.sha256(path.read_bytes()).digest())
+        digest = hashlib.sha256(head.encode("ascii") + b"\\0" + hashlib.sha256(tracked).digest() + hashlib.sha256(staged).digest() + untracked.digest())
+        adapter_digest = None
+        if adapter_path and Path(adapter_path).is_file() and not Path(adapter_path).is_symlink():
+            adapter_digest = hashlib.sha256(Path(adapter_path).read_bytes()).hexdigest()
+        checker_digest = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
+        digest.update((adapter_digest or "").encode("ascii") + checker_digest.encode("ascii"))
+        return {"algorithm": "sha256", "digest": digest.hexdigest(), "revision": head, "valid": True,
+                "adapter_sha256": adapter_digest, "checker_sha256": checker_digest}
+    except (OSError, subprocess.CalledProcessError):
+        return {"algorithm": "sha256", "digest": None, "revision": None, "valid": False,
+                "reason": "git source fingerprint unavailable"}
 
 def _write_evidence(evidence_dir, payload, results):
     evidence_dir = Path(evidence_dir)
     evidence_dir.mkdir(parents=True, exist_ok=True)
-    json_path = evidence_dir / "evidence.json"
-    markdown_path = evidence_dir / "evidence.md"
-    json_tmp = evidence_dir / ".evidence.json.tmp"
-    json_tmp.write_text(json.dumps(payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-    os.replace(json_tmp, json_path)
-
-    lines = []
-    lines.append("# Verification evidence")
-    lines.append("")
-    lines.append("- generated: %s" % payload["finished_at"])
-    lines.append("- adapter: %s" % (payload["adapter"] or "<defaults/discovery>"))
-    lines.append("- repo: %s" % payload["repo"])
-    lines.append("- scope: %s" % payload["scope"])
-    lines.append("- result: **%s**" % payload["result"].upper())
-    command_line = "bash .aiek/scripts/verify.py --adapter .aiek/adapter.md --scope %s" % (
-        payload["scope"],
-    )
-    for path in payload.get("paths") or []:
-        command_line += " --path %s" % path
-    lines.append("- command: `%s`" % command_line)
-    lines.append("")
-    lines.append("| # | check | command | exit | status | duration |")
-    lines.append("|---|---|---|---|---|---|")
+    run_dir = evidence_dir / "runs" / payload["run_id"]
+    run_dir.mkdir(parents=True, exist_ok=True)
+    json_path = run_dir / "evidence.json"
+    markdown_path = run_dir / "evidence.md"
+    payload["evidence"] = {"json": str(json_path), "markdown": str(markdown_path)}
+    json_path.write_text(json.dumps(payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    command = "python3 .aiek/scripts/verify.py --repo %s --adapter %s --scope %s --timeout %s%s%s%s" % (
+        shlex.quote(payload["repo"]), shlex.quote(payload["adapter"] or ".aiek/adapter.md"),
+        payload["scope"], payload["timeout_s"],
+        "" if not payload.get("only") else " --only %s" % shlex.quote(",".join(payload["only"])),
+        "".join(" --path %s" % shlex.quote(str(path)) for path in (payload.get("paths") or [])),
+        "".join(" --require-case %s" % shlex.quote("%s:%s" % (key, case)) for key, cases in payload.get("acceptance_cases", {}).items() for case in cases))
+    lines = [
+        "# Verification evidence", "", "- run ID: %s" % payload["run_id"],
+        "- command: `%s`" % command,
+        "- generated: %s" % payload["finished_at"],
+        "- adapter: %s" % (payload["adapter"] or "<defaults/discovery>"),
+        "- repo: %s" % payload["repo"], "- scope: %s" % payload["scope"],
+        "- result: **%s**" % payload["result"].upper(),
+        "- completion: **%s**" % payload["completion"], "",
+        "| # | check | command | exit | status | duration |", "|---|---|---|---|---|---|",
+    ]
     for index, result in enumerate(results, 1):
-        lines.append(
-            "| %d | %s | `%s` | %s | %s | %ss |"
-            % (
-                index,
-                result["key"],
-                result["command"],
-                result["exit_code"],
-                result["status"],
-                result["duration_s"],
-            )
-        )
-    for warning in payload["warnings"]:
-        lines.append("")
-        lines.append("> warning: %s" % warning)
+        lines.append("| %d | %s | `%s` | %s | %s | %ss |" %
+                     (index, result["key"], result["command"], result["exit_code"], result["status"], result["duration_s"]))
     for result in results:
-        lines.append("")
-        lines.append("## %s — %s" % (result["key"], result["status"]))
-        lines.append("")
+        lines.extend(("", "## %s — %s" % (result["key"], result["status"]), "", "```", "$ %s" % result["command"]))
         if result.get("error"):
             lines.append("error: %s" % result["error"])
-        lines.append("```")
-        lines.append("$ %s" % result["command"])
         if result["stdout_tail"]:
             lines.append(result["stdout_tail"])
         if result["stderr_tail"]:
-            lines.append("# stderr:")
-            lines.append(result["stderr_tail"])
+            lines.extend(("# stderr:", result["stderr_tail"]))
         lines.append("```")
+    for warning in payload["warnings"]:
+        lines.extend(("", "> warning: %s" % warning))
     markdown_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
-    return {"json": str(json_path), "markdown": str(markdown_path)}
+    for source, alias in ((json_path, evidence_dir / "evidence.json"), (markdown_path, evidence_dir / "evidence.md")):
+        temporary = alias.with_name("." + alias.name + "." + payload["run_id"] + ".tmp")
+        temporary.write_bytes(source.read_bytes())
+        os.replace(temporary, alias)
+    pointer = evidence_dir / "latest.json"
+    temporary = pointer.with_name(".latest.json." + payload["run_id"] + ".tmp")
+    temporary.write_text(json.dumps({"run_id": payload["run_id"], "evidence": payload["evidence"]}, indent=2) + "\n", encoding="utf-8")
+    os.replace(temporary, pointer)
+    return payload["evidence"]
 
+
+def _baseline_is_committed_clean(path, repo):
+    try:
+        path = Path(path)
+        if path.is_symlink():
+            return False
+        relative = path.resolve().relative_to(Path(repo).resolve()).as_posix()
+        subprocess.run(["git", "-C", str(repo), "diff", "--quiet", "--", relative], check=True, capture_output=True)
+        subprocess.run(["git", "-C", str(repo), "diff", "--cached", "--quiet", "--", relative], check=True, capture_output=True)
+        tracked = subprocess.run(["git", "-C", str(repo), "ls-files", "--error-unmatch", relative], check=True, capture_output=True)
+        return bool(tracked.stdout)
+    except (ValueError, OSError, subprocess.CalledProcessError):
+        return False
 
 def verify(adapter=None, repo=None, scope="changed", only=None, paths=None,
-           json_output=False, dry_run=False, timeout=600, evidence_dir=None):
+           json_output=False, dry_run=False, timeout=600, evidence_dir=None, require_cases=None):
     """Run adapter verification commands; returns the process exit code (0/1/2)."""
     warnings = []
     try:
@@ -513,6 +638,20 @@ def verify(adapter=None, repo=None, scope="changed", only=None, paths=None,
             file=sys.stderr,
         )
         return 1
+    required_cases = {}
+    for spec in require_cases or []:
+        if ":" not in spec:
+            print("error: --require-case must be KEY:ID", file=sys.stderr)
+            return 2
+        key, ident = spec.split(":", 1)
+        if key not in COMMAND_KEYS or not ident or ident in required_cases.setdefault(key, set()):
+            print("error: invalid or duplicate --require-case %r" % spec, file=sys.stderr)
+            return 2
+        required_cases[key].add(ident)
+    for key in required_cases:
+        if not any(item["key"] == key and "{junit}" in item["command"] for item in selected):
+            print("error: --require-case %s needs a {junit} command" % key, file=sys.stderr)
+            return 2
 
     missing_paths = _apply_paths(selected, paths)
     if missing_paths:
@@ -524,6 +663,7 @@ def verify(adapter=None, repo=None, scope="changed", only=None, paths=None,
             file=sys.stderr,
         )
         return 2
+
 
     baselines = _load_baselines(resolved, repo_path, warnings)
     if baselines["prose_entries"]:
@@ -592,12 +732,18 @@ def verify(adapter=None, repo=None, scope="changed", only=None, paths=None,
                 )
             return 1
         return 0
+    run_id = str(uuid.uuid4())
+    junit_reports = _apply_junit_report(selected, evidence_dir / "runs" / run_id / "reports")
 
     out = sys.stderr if json_output else sys.stdout
     results = []
     failures = []
     accepted_failures = []
     refused_results = []
+    source_before = _source_fingerprint(repo_path, adapter_path, evidence_dir)
+    run_dir = evidence_dir / "runs" / run_id
+    run_dir.mkdir(parents=True, exist_ok=True)
+    (run_dir / "run.json").write_text(json.dumps({"run_id": run_id, "status": "running", "started_at": started_at, "scope": scope, "only": only_keys, "paths": paths, "source": {"before": source_before}}, indent=2) + "\n", encoding="utf-8")
     for item in selected:
         if item["refused_reason"]:
             print(
@@ -639,43 +785,56 @@ def verify(adapter=None, repo=None, scope="changed", only=None, paths=None,
             "baseline_accepted": False,
             "baseline_entry": None,
         }
-        if result["status"] != "pass":
-            combined = "\n".join(
-                (result["stdout_tail"], result["stderr_tail"])
-            )
-            for file_entry in baselines["file_entries"]:
-                matched = next(
-                    (entry for entry in file_entry["entries"] if entry in combined), None
-                )
-                if matched is not None:
-                    result["status"] = "baseline_accepted"
-                    result["baseline_accepted"] = True
-                    result["baseline_entry"] = {
-                        "name": file_entry["name"],
-                        "path": file_entry["path"],
-                        "entry": matched,
-                    }
-                    accepted_failures.append(
-                        "%s: %s (baseline %s)" % (item["key"], matched, file_entry["name"])
-                    )
-                    print(
-                        "  [baseline] accepted known failure: %s" % matched,
-                        file=out,
-                        flush=True,
-                    )
-                    break
-        if result["status"] in ("fail", "timeout"):
+        if _zero_tests(result):
+            result["status"] = "incomplete"
+            result["error"] = "required verification command reported zero tests"
+        case_results = _junit_case_results(junit_reports[item["key"]]) if item["key"] in junit_reports else None
+        if item["key"] in junit_reports and case_results is None:
+            result["status"] = "incomplete"
+            result["error"] = "JUnit report missing or malformed"
+        required = required_cases.get(item["key"], set())
+        missing_required = sorted(required - set(case_results or {}))
+        required_failed = sorted(case for case in required if (case_results or {}).get(case) != "passed")
+        result["case_results"] = case_results
+        if required and (case_results is None or missing_required or required_failed):
+            result["status"] = "incomplete" if case_results is None or missing_required else "fail"
+            result["error"] = "required JUnit cases missing/invalid or not passed: %s" % ", ".join(sorted(set(missing_required + required_failed)))
+        if case_results is not None and raw["exit_code"] == 0 and any(state != "passed" for state in case_results.values()):
+            result["status"] = "fail"
+            result["error"] = "JUnit results contradict successful command exit"
+        if result["status"] == "fail" and raw["exit_code"] == 1 and case_results is not None and not required_failed and item["key"] in junit_reports:
+            failure_ids = sorted(case for case, state in case_results.items() if state == "failed")
+            known_ids = {entry for baseline in baselines["file_entries"] for entry in baseline["entries"]}
+            clean_baseline = bool(baselines["file_entries"]) and all(_baseline_is_committed_clean(entry["path"], repo_path) for entry in baselines["file_entries"])
+            report_eligible = all(state not in ("error", "skipped") for state in case_results.values())
+            if failure_ids and report_eligible and all(identifier in known_ids for identifier in failure_ids) and clean_baseline:
+                result["status"] = "baseline_accepted"
+                result["baseline_accepted"] = True
+                result["baseline_failure_ids"] = failure_ids
+                accepted_failures.append("%s: %s" % (item["key"], ", ".join(failure_ids)))
+        if result["status"] in ("fail", "timeout", "incomplete"):
             failures.append("%s: %s" % (item["key"], result["status"]))
         results.append(result)
-
     duration = round(time.monotonic() - started, 2)
-    result_name = "pass" if not failures else "fail"
     finished_at = _now()
+    source_after = _source_fingerprint(repo_path, adapter_path, evidence_dir)
+    source_valid = bool(source_before.get("valid") and source_after.get("valid"))
+    snapshot_valid = bool(source_valid and source_before["digest"] == source_after["digest"])
+    if not source_valid:
+        warnings.append("source fingerprint unavailable; command results remain advisory and completion unverified")
+    elif not snapshot_valid:
+        failures.append("source snapshot changed during verification")
+    result_name = "pass" if not failures else "fail"
+    required_total = sum(len(cases) for cases in required_cases.values())
+    proven = sum(1 for key, cases in required_cases.items() for case in cases if any(result.get("key") == key and result.get("status") in ("pass", "baseline_accepted") and case in (result.get("case_results") or {}) and result["case_results"][case] == "passed" for result in results))
+    completion = "verified" if required_total and proven == required_total and snapshot_valid and not failures else "unverified"
+    runtime = {"status": "not_checked", "reason": "no runtime probe configured"}
     payload = {
-        "schema_version": "1",
-        "tool": "verify.py",
+        "schema_version": "2",
+        "run_id": run_id,
         "dry_run": False,
         "result": result_name,
+        "completion": completion,
         "scope": scope,
         "only": only_keys,
         "paths": paths,
@@ -685,23 +844,21 @@ def verify(adapter=None, repo=None, scope="changed", only=None, paths=None,
         "finished_at": finished_at,
         "duration_s": duration,
         "timeout_s": timeout,
+        "source": {"before": source_before, "after": source_after, "valid": snapshot_valid},
+        "runtime": runtime,
         "commands": results,
         "failures": failures,
         "baseline": {
             "files": baselines["file_entries"],
-            "prose": [
-                {"name": entry["name"], "value": entry["value"]}
-                for entry in baselines["prose_entries"]
-            ],
-            "commands": [
-                {"name": entry["name"], "value": entry["value"]}
-                for entry in baselines["command_entries"]
-            ],
+            "prose": [{"name": entry["name"], "value": entry["value"]} for entry in baselines["prose_entries"]],
+            "commands": [{"name": entry["name"], "value": entry["value"]} for entry in baselines["command_entries"]],
             "accepted_failures": accepted_failures,
         },
         "warnings": warnings,
     }
+
     evidence_paths = _write_evidence(evidence_dir, payload, results)
+    (run_dir / "run.json").write_text(json.dumps({"run_id": run_id, "status": "completed", "finished_at": finished_at, "result": result_name, "completion": completion, "evidence": evidence_paths}, indent=2) + "\n", encoding="utf-8")
     payload["evidence"] = evidence_paths
 
     print("", file=out)
@@ -794,6 +951,7 @@ def main(argv=None):
         metavar="PATH",
         help="where to write evidence.md/evidence.json (default: <repo>/.aiek/evidence)",
     )
+    parser.add_argument("--require-case", action="append", metavar="KEY:ID", help="require exact JUnit case result; repeat per case")
     args = parser.parse_args(argv)
     if args.timeout <= 0:
         parser.error("--timeout must be a positive number of seconds")
@@ -807,6 +965,7 @@ def main(argv=None):
         dry_run=args.dry_run,
         timeout=args.timeout,
         evidence_dir=args.evidence_dir,
+        require_cases=args.require_case,
     )
 
 

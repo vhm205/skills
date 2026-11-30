@@ -25,6 +25,8 @@ These steps satisfy execution, verification and self-review inline. Do not load
 create separate stage reports, or rerun checks on unchanged state and scope. Load a skill
 only for guidance needed by the actual problem. Do not create spec/plan/tasks for Small work.
 
+For interrupted work, use the existing tracker/task artifact as the only status source; follow [handoffs.md](handoffs.md) for checkpoint and resume. Do not add a second progress document for a Small change.
+
 ## Escalation
 
 - Unknown cause: use `systematic-debugging` before classifying the fix. Local source and a

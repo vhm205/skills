@@ -64,8 +64,8 @@ jobs:
         with:
           node-version: '20'
 
-      - name: Install PyYAML for the checkers
-        run: python -m pip install --upgrade pip pyyaml
+      - name: Install PyYAML and pytest for the helper tests
+        run: python -m pip install --upgrade pip pyyaml pytest
 
       - name: Static kit checks (skills, references, manifests, metadata parity)
         run: bash scripts/check.sh
@@ -123,8 +123,8 @@ jobs:
         with:
           node-version: '20'
 
-      - name: Install PyYAML for the checkers
-        run: python -m pip install --upgrade pip pyyaml
+      - name: Install PyYAML and pytest for the helper tests
+        run: python -m pip install --upgrade pip pyyaml pytest
 
       - name: Static kit checks
         run: bash scripts/check.sh

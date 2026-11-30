@@ -54,8 +54,7 @@ tracker_notes: "Tickets are OSA-NNN on the Plane instance. Bug rows from QA use 
 
 Two repositories checked out side by side on the same branch name: `orchexa-be` (Python 3.12 /
 FastAPI monolith under `bridge/`, plus `services/`) and `orchexa-fe` (Next.js dashboard and the
-widget SDK). Commands run from the `orchexa-be` root. Paths below are as they exist on
-`staging`; a feature branch may not carry all of them.
+widget SDK). Commands below run from the `orchexa-be/` root unless they explicitly say `orchexa-fe/`; FE commands require changing to that sibling repo first. Paths below are as they exist on `staging`; a feature branch may not carry all of them.
 
 ## Where the real process lives — read these, they are not restated here
 
@@ -85,12 +84,24 @@ Kit lanes map onto that lifecycle: `intaking-ticket` = Gate 0, `verifying-change
 | React component layout (real CSS) | `orchexa-fe/e2e-ui/` |
 | Model output | skill `e2e-agent-test` |
 
+For isolated FE component evidence without login/backend data, run from workspace root: `cd orchexa-fe && npx playwright test --config e2e-ui/playwright.config.ts e2e-ui/dashboard-ui.spec.ts --grep '<stable issue/flow title>' --trace on`. This Vite harness uses local fixtures/stubs, asserts DOM behavior, captures screenshots in `orchexa-fe/e2e-ui/evidence/` and traces in `orchexa-fe/test-results/`. It proves only that isolated component flow, not live-app integration; choose the specific test matching requested AC, not a generic smoke as proof of unrelated issues.
+
+Workspace root may not be a Git repository. Fingerprint `orchexa-be/` and `orchexa-fe/` revisions/status separately, plus relevant untracked test/config inputs; root Git status cannot represent nested repos. Retain per-run artifacts separately and record each repo snapshot alongside command and artifact paths.
+
 Naming: `tests/pure/test_bugNNN_<slug>_<date>.py`, paired with
 `tests/integration/test_bugNNN_<slug>_db.py` when there is SQL.
 
 Integration tests are opt-in: `eval "$(scripts/test-db.sh)"` provisions a throwaway Postgres and
 exports `RUN_DB_TESTS=1`. A faster dockerised lane and its traps are in
 `docs/ONBOARDING/05-dev-vao-viec.md` §3.
+
+## Live-LLM acceptance (conditional)
+
+Use only when an acceptance criterion depends on model behavior; keep deterministic API/UI checks separate. Use a disposable, explicitly identified test fixture and isolated environment—never customer data or shared staging/production. Record every attempt, including provider/quota/environment failures and retries; these are unverified, not product passes. For each trial, retain sanitized provider/route metadata when observable, request/conversation and terminal run/job IDs, trace/evidence path, and expected rubric/result.
+
+Wait on that run ID until model/tool/job reaches terminal state; assert expected tool effects and persistence, then verify the corresponding UI state and refresh/reopen when persistence is in scope. HTTP 200, first token, assistant completion text, or SSE closure alone is not success. If a required ID, terminal state, side effect, persistence, or UI assertion cannot be observed, mark the criterion unverified and preserve the failed attempt.
+
+For served-code identity, report FE/BE source revision plus relevant dirty/untracked inputs and runtime/build identity from the serving process or artifact. If live runtime identity cannot be observed, say `unknown`; source revision alone does not establish what served the request.
 
 **Every new SQL statement needs a test that runs it against real Postgres.** The pure suite uses
 a fake database and never parses SQL, so a broken query there is a silent no-op.

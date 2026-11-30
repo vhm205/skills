@@ -117,14 +117,47 @@ create a second plan. `speckit-preset` is irrelevant in that mode. See
 
 ## `baselines`
 
-A project with known, accepted failures lists them under `baselines`. "Green" then means
+ A project with known, accepted failures lists them under `baselines`. "Green" then means
 *no failures beyond the baseline*, not zero failures, for `verifying-change` and
 `test-driven-development`. Each entry says whether it is machine-readable (`kind: file`), a
-reproducible command (`kind: command`), or prose a person must read (`kind: prose`), because
-they cost very different amounts of attention. A baseline may shrink. It may never be widened
-to absorb a new failure.
+reproducible command (`kind: command`), or prose a person must read (`kind: prose`). A baseline
+may shrink. It may never be widened to absorb a new failure. The verifier may match `kind: file`
+failures only against a complete, structured testcase/failure identifier set from selected
+command. Never accept a run on substring coincidence; if output cannot be classified fully, keep
+result failed or unverified. `kind: prose` and `kind: command` are human guidance only; never
+machine-accept failures.
+ Timeouts, crashes, collection errors, malformed/incomplete reports, missing required checks, and
+zero-test runs are not baseline-eligible. A failed selected command with only fully identified
+known failures is `baseline_accepted`, not a clean pass. Local evidence is advisory, not
+tamper-proof; inspect its provenance and source/config/runtime validity before reuse.
 
-The v1 key `baseline: <path-or-prose>` is still accepted; new adapters should use `baselines`.
+## Verification evidence
+
+The optional `.aiek/scripts/verify.py` helper emits JSON schema version `2`. Each execution
+gets unique `run_id` and records under `.aiek/evidence/runs/<run_id>/`; `latest.json` points to
+the newest complete record. `evidence.json` and `evidence.md` remain replaceable latest-view
+aliases for v1 consumers. `run.json` records `running` before checks and remains `running` if the
+process is interrupted. The fingerprint uses Git `HEAD`, staged/tracked changes and non-ignored
+untracked files (NUL-delimited paths), plus adapter and checker SHA-256 values; it excludes the
+configured evidence directory and common dependency/build caches. Untracked symlinks, directories,
+and nested repositories make source fingerprint unavailable rather than being silently omitted.
+Non-Git repositories remain advisory/unverified; the helper does not walk their source trees.
+
+Use `--require-case KEY:CLASSNAME::TEST_NAME` once per required acceptance case. Its selected
+command must contain `{junit}`, for example `pytest -q --junitxml={junit} tests`. The helper
+substitutes a fresh `.aiek/evidence/runs/<run_id>/reports/<KEY>.xml` path, parses complete unique
+JUnit case IDs, and records each outcome. A required case counts only when present and passed;
+missing, skipped, errored, malformed or duplicate cases fail or remain incomplete. `completion:
+verified` is emitted only when at least one explicitly required case is proven, all are proven,
+all checks have acceptable outcomes, and source/adapter/checker inputs remain stable. Without
+explicit required-case mapping, result can be `pass` but completion remains `unverified`.
+
+Baseline waiver is narrower: only command exit code `1`, complete JUnit XML, all observed failures
+identified, and every failure ID in a clean committed v2 `baselines` file can produce
+`baseline_accepted`. No waiver applies to exit codes other than `1`, missing/malformed reports,
+errors, skipped tests, new failures, dirty/symlink baselines or legacy v1 `baseline`. Text/prose
+baselines are never machine-matched. Evidence replay command records repo, adapter, scope, `--only`,
+timeout, paths, and required cases. Local evidence is advisory, not tamper-proof.
 
 ## Repositories
 
