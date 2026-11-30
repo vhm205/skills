@@ -327,7 +327,10 @@ def _load_baselines(resolved, repo, warnings):
             path = Path(value).expanduser()
             if not path.is_absolute():
                 path = repo / path
+            legacy = entry["name"] == "baseline"
             try:
+                if path.is_symlink() or legacy:
+                    raise OSError("legacy or symlink baseline is not machine-matchable")
                 lines = path.read_text(encoding="utf-8").splitlines()
             except (OSError, UnicodeDecodeError):
                 warnings.append(
@@ -835,6 +838,8 @@ def verify(adapter=None, repo=None, scope="changed", only=None, paths=None,
         "dry_run": False,
         "result": result_name,
         "completion": completion,
+        "acceptance": {"required": required_total, "proven": proven, "complete": bool(required_total and proven == required_total and snapshot_valid and not failures)},
+        "acceptance_cases": {key: sorted(cases) for key, cases in required_cases.items()},
         "scope": scope,
         "only": only_keys,
         "paths": paths,
@@ -864,7 +869,7 @@ def verify(adapter=None, repo=None, scope="changed", only=None, paths=None,
     print("", file=out)
     print("verify: %s" % ("PASS" if result_name == "pass" else "FAIL"), file=out)
     passed = len([result for result in results if result["status"] == "pass"])
-    failed = len([result for result in results if result["status"] in ("fail", "timeout")])
+    failed = len([result for result in results if result["status"] in ("fail", "timeout", "incomplete")])
     if accepted_failures:
         print("  baseline-accepted known failures: %d" % len(accepted_failures), file=out)
     if refused_results:

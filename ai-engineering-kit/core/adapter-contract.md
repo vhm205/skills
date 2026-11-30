@@ -159,6 +159,8 @@ errors, skipped tests, new failures, dirty/symlink baselines or legacy v1 `basel
 baselines are never machine-matched. Evidence replay command records repo, adapter, scope, `--only`,
 timeout, paths, and required cases. Local evidence is advisory, not tamper-proof.
 
+The v1 key `baseline: <path-or-prose>` remains accepted for compatibility but is never machine-matchable.
+
 ## Repositories
 
 For a change that spans repositories, list them under `repos` (`name: path`). Paths resolve
